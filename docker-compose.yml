@@ -1,0 +1,18 @@
+version: "3.8"
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: stripe_webhook_db
+    ports:
+      - "13306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_DATABASE: stripe_webhook_db
+      MYSQL_USER: webhook_user
+      MYSQL_PASSWORD: webhook_password
+    volumes:
+      - stripe_webhook_mysql_data:/var/lib/mysql
+
+volumes:
+  stripe_webhook_mysql_data:

@@ -1,0 +1,25 @@
+{
+  "name": "stripe-webhook-idempotency",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "mariadb": "^3.5.2",
+    "next": "^15.5.19",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "stripe": "^14.25.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.60.0",
+    "@prisma/client": "^5.22.0",
+    "@types/node": "^25.9.2",
+    "@types/react": "^19.2.17",
+    "prisma": "^5.22.0",
+    "typescript": "^6.0.3"
+  }
+}

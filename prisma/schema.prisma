@@ -1,0 +1,40 @@
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL") // 5系ではここに直感的に記述して問題ありません
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+enum SubscriptionStatus {
+  active
+  inactive
+}
+
+model UserSubscription {
+  userId     String             @id @map("user_id") @db.VarChar(255)
+  status     SubscriptionStatus @map("status")
+  limitQuota Int                @map("limit_quota")
+  planRank   String             @map("plan_rank") @db.VarChar(255)
+  updatedAt  DateTime           @updatedAt @map("updated_at")
+
+  @@map("user_subscriptions")
+}
+
+model ProcessedWebhook {
+  id          String   @id @map("id") @db.VarChar(255)
+  processedAt DateTime @default(now()) @map("processed_at")
+
+  @@map("processed_webhooks")
+}
+
+model ReceiptLog {
+  id        String   @id @map("id") @db.VarChar(255)
+  userId    String   @map("user_id") @db.VarChar(255)
+  eventId   String   @map("event_id") @db.VarChar(255)
+  amount    Int      @map("amount")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("receipt_logs")
+}
