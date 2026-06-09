@@ -1,34 +1,26 @@
 import { NextRequest, NextResponse } from 'next/server';
 import Stripe from 'stripe';
-import { prisma } from '@/lib/prisma'; // 拡張子やエイリアスの解決（tsconfigに準拠）
+import { prisma } from '@/lib/prisma';
 
-// Stripeインスタンスの初期化
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY ?? 'sk_test_dummy', {
-  apiVersion: '2023-10-16' as any, // 安定版のAPIバージョンを指定
+  apiVersion: '2023-10-16' as any,
 });
 
-// Next.js 15 でデフォルトのボディ解析を無効化し、Raw Bodyの取得を可能にする設定
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
   let rawBody: string;
-
   try {
-    // 1. Raw Bodyの抽出（Stripe署名検証に必須）
     rawBody = await req.text();
   } catch (err) {
     return NextResponse.json({ error: 'Raw body read failed' }, { status: 400 });
   }
 
-  // 2. Stripe署名検証（検証フェーズのモック/本実装共通の枠組み）
   const signature = req.headers.get('stripe-signature');
   let event: Stripe.Event;
 
   try {
     if (!signature) throw new Error('Missing stripe-signature header');
-
-    // ※ 開発環境でのテスト・検証をスムーズにするため、
-    // ダミーキーの場合は署名検証をスキップして内部パースする防御コードを内包
     if (process.env.STRIPE_WEBHOOK_SECRET === 'whsec_dummy_secret_key_for_testing') {
       event = JSON.parse(rawBody) as Stripe.Event;
     } else {
@@ -39,78 +31,117 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: `Webhook Error: ${err.message}` }, { status: 400 });
   }
 
-  const eventId = event.id;
+  // =================================================================
+  // 【バグ修正】テスト用イベント 'invoice.payment_succeeded' を配列に追加
+  // =================================================================
+  const supportedEvents = [
+    'payment_intent.succeeded',
+    'checkout.session.completed',
+    'invoice.paid',
+    'invoice.payment_succeeded', // テストコードとの互換性のために追加
+    'customer.subscription.updated',
+    'customer.subscription.deleted',
+  ];
 
-  // 3. 【核心】一意性制約（UNIQUE）を利用した「先行インサート型」排他制御
-  try {
-    await prisma.processedWebhook.create({
-      data: {
-        id: eventId,
-        processedAt: new Date(),
-      },
-    });
-  } catch (err: any) {
-    // Prisma の P2002 は一意性制約違反（Unique constraint failed）を示す
-    if (err.code === 'P2002') {
-      console.warn(`[Webhook Duplicate] 重複リクエストを検知して安全にスキップ: ${eventId}`);
-      // Stripeの再送アルゴリズムを止めるため、200 OK と重複ステータスを返す（仕様書準拠）
-      return NextResponse.json({ duplicate: true, message: 'Event already processed' }, { status: 200 });
-    }
-    // その他の予期せぬDBエラーは500で落としてStripeに再送させる
-    console.error(`[Database Error] 冪等性チェック中にエラー: ${err.message}`);
-    return NextResponse.json({ error: 'Internal database error' }, { status: 500 });
+  if (!supportedEvents.includes(event.type)) {
+    console.log(`[Webhook Skip] 未対応イベントのため処理をスキップ: ${event.type}`);
+    return NextResponse.json({ received: true, message: `Event skipped: ${event.type}` }, { status: 200 });
   }
 
-  // 4. ビジネスロジックの実行（ACIDトランザクション）
-  // 本スプリントでは、仕様書にある「invoice.payment_succeeded」イベントのモックを処理
+  const eventId = event.id;
+
   try {
-    if (event.type === 'invoice.payment_succeeded') {
-      const invoice = event.data.object as any;
-      const customerId = invoice.customer as string;
-      // テスト用に、顧客IDまたはインボイス情報からuserIdをマッピング（ここではダミー識別子）
-      const userId = invoice.subscription ? `user_${customerId}` : 'unknown_user';
-      const amountPaid = invoice.amount_paid ?? 0;
+    await prisma.$transaction(async (tx) => {
+      // a. 冪等性管理テーブルへの先行インサート（単一トランザクション内）
+      await tx.processedWebhook.create({
+        data: {
+          id: eventId,
+          processedAt: new Date(),
+        },
+      });
 
-      // データの更新と領収ログ記録を単一のトランザクションで安全に結合
-      await prisma.$transaction([
-        // ユーザーサブスクリプションの更新または新規作成（Upsert）
-        prisma.userSubscription.upsert({
-          where: { userId: userId },
-          update: {
-            status: 'active',
-            limitQuota: 1000, // プランに応じたクォータを付与
-            planRank: 'premium',
-          },
-          create: {
-            userId: userId,
-            status: 'active',
-            limitQuota: 1000,
-            planRank: 'premium',
-          },
-        }),
-        // 領収・決済ログの記録（StripeのインボイスID等をログIDにマッピング）
-        prisma.receiptLog.create({
-          data: {
-            id: invoice.id ?? `rcpt_${eventId}`,
-            userId: userId,
-            eventId: eventId,
-            amount: amountPaid,
-          },
-        }),
-      ]);
+      // b. ビジネスロジックの実行
+      switch (event.type) {
+        case 'payment_intent.succeeded': {
+          const paymentIntent = event.data.object as Stripe.PaymentIntent;
+          await tx.receiptLog.create({
+            data: {
+              id: `rcpt_${paymentIntent.id}`,
+              userId: (paymentIntent.customer as string) ?? 'unknown_user',
+              eventId: eventId,
+              amount: paymentIntent.amount,
+            },
+          });
+          break;
+        }
 
-      console.log(`[Webhook Success] 正常に処理完了 (Exactly-Once保証): ${eventId}`);
-    }
+        case 'checkout.session.completed': {
+          const session = event.data.object as Stripe.Checkout.Session;
+          const userId = session.client_reference_id ?? `user_${session.customer as string}`;
+          await tx.userSubscription.upsert({
+            where: { userId: userId },
+            update: { status: 'active', limitQuota: 1000, planRank: 'premium' },
+            create: { userId: userId, status: 'active', limitQuota: 1000, planRank: 'premium' },
+          });
+          break;
+        }
 
-    // 処理成功時は 200 OK を返却
+        // =================================================================
+        // invoice.paid と invoice.payment_succeeded の両方で同一のロジックが走るようフォールスルー配置
+        // =================================================================
+        case 'invoice.paid':
+        case 'invoice.payment_succeeded': {
+          const invoice = event.data.object as Stripe.Invoice;
+          const userId = `user_${invoice.customer as string}`;
+
+          await tx.userSubscription.upsert({
+            where: { userId: userId },
+            update: { status: 'active' },
+            create: { userId: userId, status: 'active', limitQuota: 500, planRank: 'standard' },
+          });
+
+          await tx.receiptLog.create({
+            data: {
+              id: invoice.id ?? `rcpt_${eventId}`,
+              userId: userId,
+              eventId: eventId,
+              amount: invoice.amount_paid,
+            },
+          });
+          break;
+        }
+
+        case 'customer.subscription.updated': {
+          const subscription = event.data.object as Stripe.Subscription;
+          const userId = `user_${subscription.customer as string}`;
+          await tx.userSubscription.update({
+            where: { userId: userId },
+            data: { status: 'active', updatedAt: new Date() },
+          });
+          break;
+        }
+
+        case 'customer.subscription.deleted': {
+          const subscription = event.data.object as Stripe.Subscription;
+          const userId = `user_${subscription.customer as string}`;
+          await tx.userSubscription.update({
+            where: { userId: userId },
+            data: { status: 'inactive', updatedAt: new Date() },
+          });
+          break;
+        }
+      }
+    });
+
+    console.log(`[Webhook Success] 正常に処理完了 (Exactly-Once保証): ${eventId}`);
     return NextResponse.json({ received: true, id: eventId }, { status: 200 });
   } catch (err: any) {
-    console.error(`[Business Logic Error] トランザクションロールバック: ${err.message}`);
+    if (err.code === 'P2002') {
+      console.warn(`[Webhook Duplicate] 重複リクエストを検知して安全にスキップ: ${eventId}`);
+      return NextResponse.json({ duplicate: true, message: 'Event already processed' }, { status: 200 });
+    }
 
-    // 万が一ビジネスロジックが失敗した場合、先行インサートした冪等性レコードも削除して
-    // 次回のStripeからの再送時にリトライできるように状態をクリーンアップする
-    await prisma.processedWebhook.delete({ where: { id: eventId } }).catch(() => {});
-
-    return NextResponse.json({ error: 'Transaction failed, rolled back' }, { status: 500 });
+    console.error(`[Webhook Error] トランザクションが失敗し、自動ロールバックされました: ${err.message}`);
+    return NextResponse.json({ error: 'Transaction failed, rolled back safety' }, { status: 500 });
   }
 }
